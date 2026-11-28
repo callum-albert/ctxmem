@@ -14,30 +14,72 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from memory_core import ProjectMemoryStore, get_git_changed_files  # noqa: E402
+from memory_core import MEMORY_DIR_NAME, ProjectMemoryStore, get_git_changed_files  # noqa: E402
 
 MAX_HANDOFF_CHARS = 2400
 MAX_INDEX_CHARS = 1800
+_LOCAL_AGENT_DIRS = {".agents", ".agent", "_agents", "_agent"}
 
 
-def _resolve_root(payload: Dict[str, Any]) -> Path:
-    # Prefer workspace root containing .agents/plugins/project-memory
-    candidate = SCRIPT_DIR.parent.parent.parent.parent
-    if (candidate / ".agents").is_dir():
-        return candidate.resolve()
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _is_project_local_plugin() -> bool:
+    """Return True if this hook script lives inside <project>/.agents/plugins/project-memory/scripts/."""
+    # scripts -> project-memory -> plugins -> .agents -> <project>
+    try:
+        plugins_dir = SCRIPT_DIR.parent.parent
+        agent_dir = plugins_dir.parent
+        return plugins_dir.name == "plugins" and agent_dir.name in _LOCAL_AGENT_DIRS
+    except Exception:
+        return False
+
+
+def _resolve_root(payload: Dict[str, Any]) -> Tuple[Path, bool]:
+    """Return (project_root, is_global_plugin)."""
+    if _is_project_local_plugin():
+        return SCRIPT_DIR.parent.parent.parent.parent.resolve(), False
     ws = payload.get("workspacePaths") or []
     if ws:
-        return Path(ws[0]).resolve()
+        return Path(ws[0]).resolve(), True
     cwd = payload.get("cwd")
     if cwd:
-        return Path(cwd).resolve()
-    return Path.cwd().resolve()
+        return Path(cwd).resolve(), True
+    return Path.cwd().resolve(), True
+
+
+def _should_activate(project_root: Path, is_global: bool) -> bool:
+    """Lazy-init guard for global plugin mode.
+
+    - Project-local plugin (deployed via ctxmem-init): always active.
+    - Global plugin: active if .project-memory/ already exists, or if project_root
+      is a Git repository (has .git) and not the user's home/filesystem root.
+    """
+    if not is_global:
+        return True
+    if not project_root.is_dir():
+        return False
+    if (project_root / MEMORY_DIR_NAME).is_dir():
+        return True
+    # Avoid auto-creating .project-memory in home dir or filesystem root
+    try:
+        if project_root == Path.home().resolve() or project_root == project_root.parent:
+            return False
+    except Exception:
+        pass
+    return (project_root / ".git").exists()
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -48,7 +90,10 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def handle_session_start(store: ProjectMemoryStore, payload: Dict[str, Any]) -> Dict[str, Any]:
+    had_db = store.db_path.exists()
     store.ensure_initialized()
+    if not had_db and store.cards_dir.is_dir() and any(store.cards_dir.glob("*.md")):
+        store.rebuild_from_markdown()
     handoff = store.get_handoff()
     changed_files = get_git_changed_files(store.project_root)
 
@@ -173,6 +218,7 @@ def handle_stop(store: ProjectMemoryStore, payload: Dict[str, Any]) -> Dict[str,
 
 
 def main() -> None:
+    _configure_stdio_utf8()
     event_arg = sys.argv[1] if len(sys.argv) > 1 else ""
     raw = sys.stdin.read().strip()
     try:
@@ -181,7 +227,15 @@ def main() -> None:
         payload = {}
 
     event = event_arg or str(payload.get("hookEventName") or "")
-    store = ProjectMemoryStore(_resolve_root(payload))
+    project_root, is_global = _resolve_root(payload)
+
+    if not _should_activate(project_root, is_global):
+        out = {"decision": "allow"} if event == "Stop" else {}
+        sys.stdout.write(json.dumps(out, ensure_ascii=False))
+        sys.stdout.flush()
+        return
+
+    store = ProjectMemoryStore(project_root)
 
     try:
         if event == "SessionStart":

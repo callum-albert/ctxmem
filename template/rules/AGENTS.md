@@ -1,6 +1,6 @@
 # Project Memory Workflow Rules
 
-This workspace has a local cross-session **Project Memory** system (`.project-memory/`) exposed via MCP tools (`memory_handoff_get`, `memory_handoff_update`, `memory_record`, `memory_search`, `memory_read`).
+This workspace has a local cross-session **Project Memory** system (`.project-memory/`) exposed via MCP tools (`memory_handoff_get`, `memory_handoff_update`, `memory_record`, `memory_search`, `memory_read`). Always pass the active workspace root path as `project_root` when calling these tools.
 
 ## Core Habits (Keep Context Lean & Never Lose Decisions)
 
