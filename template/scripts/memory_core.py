@@ -31,7 +31,7 @@ INDEX_FILE = "INDEX.md"
 DB_FILE = "index.db"
 STATE_FILE = "state.json"
 
-VALID_CARD_TYPES = ("decision", "bugfix", "task", "requirement", "asset", "note")
+VALID_CARD_TYPES = ("decision", "bugfix", "task", "requirement", "asset", "note", "preference")
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _WORD_RE = re.compile(r"[A-Za-z0-9_./:-]+")
@@ -427,6 +427,7 @@ class ProjectMemoryStore:
         self,
         goal: str,
         status: str = "in_progress",
+        constraints: Optional[List[str]] = None,
         completed: Optional[List[str]] = None,
         next_steps: Optional[List[str]] = None,
         key_decisions: Optional[List[str]] = None,
@@ -447,25 +448,32 @@ class ProjectMemoryStore:
             f"- **Updated**: {local_now_str()}",
             f"- **Status**: {status}",
             f"- **Goal**: {goal.strip()}",
-            "",
-            "## Completed",
-            _bullets(completed),
-            "",
-            "## Next Steps",
-            _bullets(next_steps),
-            "",
-            "## Key Decisions",
-            _bullets(key_decisions),
-            "",
-            "## Open Questions / Blockers",
-            _bullets(open_questions),
-            "",
-            "## Related Files",
-            _bullets(related_files),
-            "",
-            "## Related Assets (Images / Docs)",
-            _bullets(assets),
         ]
+        if constraints and any(c and c.strip() for c in constraints):
+            sections.extend(["", "## Working Constraints & Preferences", _bullets(constraints)])
+
+        sections.extend(
+            [
+                "",
+                "## Completed",
+                _bullets(completed),
+                "",
+                "## Next Steps",
+                _bullets(next_steps),
+                "",
+                "## Key Decisions",
+                _bullets(key_decisions),
+                "",
+                "## Open Questions / Blockers",
+                _bullets(open_questions),
+                "",
+                "## Related Files",
+                _bullets(related_files),
+                "",
+                "## Related Assets (Images / Docs)",
+                _bullets(assets),
+            ]
+        )
         if notes and notes.strip():
             sections.extend(["", "## Extra Notes", notes.strip()])
         sections.append("")
@@ -478,6 +486,36 @@ class ProjectMemoryStore:
     def get_handoff(self) -> str:
         self.ensure_initialized()
         return self.handoff_path.read_text(encoding="utf-8")
+
+    def get_cards_by_type(self, card_type: str, limit: int = 12) -> List[Dict[str, Any]]:
+        """Return cards of a specific type ordered by most recently updated."""
+        self.ensure_initialized()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, file_path, title, type, summary, details, related_files, tags, assets, updated_at
+                FROM cards
+                WHERE type = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (card_type, max(1, min(limit, 50))),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "file_path": r["file_path"],
+                "title": r["title"],
+                "type": r["type"],
+                "summary": r["summary"],
+                "details": r["details"],
+                "related_files": json.loads(r["related_files"] or "[]"),
+                "tags": json.loads(r["tags"] or "[]"),
+                "assets": json.loads(r["assets"] or "[]"),
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
 
     def rebuild_index_md(self) -> str:
         """Generate compact L0 INDEX.md (map of content)."""

@@ -24,6 +24,7 @@ from memory_core import MEMORY_DIR_NAME, ProjectMemoryStore, get_git_changed_fil
 
 MAX_HANDOFF_CHARS = 2400
 MAX_INDEX_CHARS = 1800
+MAX_PREFS_CHARS = 1200
 _LOCAL_AGENT_DIRS = {".agents", ".agent", "_agents", "_agent"}
 
 
@@ -110,14 +111,29 @@ def handle_session_start(store: ProjectMemoryStore, payload: Dict[str, Any]) -> 
     index_text = store.index_md_path.read_text(encoding="utf-8") if store.index_md_path.exists() else ""
     has_cards = "(No cards recorded yet)" not in index_text
 
-    if not has_active_handoff and not has_cards:
+    # Standing user preferences / constraints (always injected unconditionally, before handoff)
+    pref_cards = store.get_cards_by_type("preference", limit=12)
+
+    if not has_active_handoff and not has_cards and not pref_cards:
         return {}
 
     parts = [
         "[Project Memory Active] Cross-session memory is enabled in `.project-memory/`.",
         "Use MCP tools `memory_search` / `memory_read` to load full details on demand, and "
-        "`memory_record` / `memory_handoff_update` to save key decisions and handoff state.",
+        "`memory_record` / `memory_handoff_update` to save key decisions, preferences, and handoff state.",
     ]
+
+    if pref_cards:
+        pref_lines = ["\n### Standing User Preferences & Constraints (MUST FOLLOW)"]
+        pref_chars = 0
+        for c in pref_cards:
+            line = f"- **{c['title']}** (`{c['id']}`): {c['summary']}"
+            if pref_chars + len(line) > MAX_PREFS_CHARS:
+                pref_lines.append("- ... (more preferences exist; use `memory_search(type='preference')` to inspect)")
+                break
+            pref_lines.append(line)
+            pref_chars += len(line)
+        parts.append("\n".join(pref_lines))
 
     if has_active_handoff:
         parts.append("\n### Current Handoff\n" + _truncate(handoff, MAX_HANDOFF_CHARS))
@@ -133,9 +149,10 @@ def handle_session_start(store: ProjectMemoryStore, payload: Dict[str, Any]) -> 
     # Reset per-session hook dedup state
     conv_id = str(payload.get("conversationId") or "default")
     state = store.load_state()
+    shown_seed = [c["id"] for c in git_hits] + [c["id"] for c in pref_cards]
     state.setdefault("sessions", {})[conv_id] = {
         "last_input_hash": "",
-        "shown_ids": [c["id"] for c in git_hits],
+        "shown_ids": list(dict.fromkeys(shown_seed)),
     }
     # Keep state file tiny (last 20 sessions)
     if len(state["sessions"]) > 20:

@@ -61,6 +61,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "enum": ["in_progress", "blocked", "ready_for_review", "done", "idle"],
                     "description": "Current status of the task.",
                 },
+                "constraints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Hard working constraints or user interaction preferences that must be followed across sessions (placed above next_steps).",
+                },
                 "completed": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -111,7 +116,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "type": {
                     "type": "string",
                     "enum": list(VALID_CARD_TYPES),
-                    "description": "Card category: decision, bugfix, task, requirement, asset, or note.",
+                    "description": "Card category: decision, bugfix, task, requirement, asset, note, or preference (standing user interaction preferences/constraints always injected at SessionStart).",
                 },
                 "summary": {
                     "type": "string",
@@ -287,6 +292,7 @@ def _call_tool(manager: StoreManager, name: str, args: Dict[str, Any]) -> Dict[s
         content = store.update_handoff(
             goal=args.get("goal", ""),
             status=args.get("status", "in_progress"),
+            constraints=args.get("constraints"),
             completed=args.get("completed"),
             next_steps=args.get("next_steps"),
             key_decisions=args.get("key_decisions"),
