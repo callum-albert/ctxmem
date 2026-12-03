@@ -192,6 +192,10 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "line_start": {"type": "integer", "description": "Start line number for archive_session."},
                 "line_end": {"type": "integer", "description": "End line number for archive_session."},
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Max characters per entry for archive_session (default 1200, max 8000).",
+                },
             },
         },
     },
@@ -344,6 +348,7 @@ def _call_tool(manager: StoreManager, name: str, args: Dict[str, Any]) -> Dict[s
                 session_id=str(args["archive_session"]),
                 line_start=int(args.get("line_start", 1) or 1),
                 line_end=int(args.get("line_end", 20) or 20),
+                max_chars=int(args.get("max_chars", 1200) or 1200),
             )
             return res or {"error": "Archived session not found"}
         if args.get("id"):

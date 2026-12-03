@@ -30,6 +30,7 @@ HANDOFF_FILE = "handoff.md"
 INDEX_FILE = "INDEX.md"
 DB_FILE = "index.db"
 STATE_FILE = "state.json"
+AUTO_CHECKPOINT_FILE = "auto_checkpoint.json"
 
 VALID_CARD_TYPES = ("decision", "bugfix", "task", "requirement", "asset", "note", "preference")
 
@@ -226,6 +227,7 @@ class ProjectMemoryStore:
         self.index_md_path = self.memory_dir / INDEX_FILE
         self.db_path = self.local_dir / DB_FILE
         self.state_path = self.local_dir / STATE_FILE
+        self.checkpoint_path = self.local_dir / AUTO_CHECKPOINT_FILE
 
     def ensure_initialized(self) -> None:
         self.cards_dir.mkdir(parents=True, exist_ok=True)
@@ -729,7 +731,7 @@ class ProjectMemoryStore:
                 for _ in f:
                     existing_lines += 1
 
-        new_entries: List[Tuple[str, int, str, str, str]] = []
+        new_entries: List[Tuple[str, int, str, str, str, str]] = []
         with src.open("r", encoding="utf-8", errors="replace") as sf:
             all_src_lines = sf.readlines()
 
@@ -740,16 +742,23 @@ class ProjectMemoryStore:
         with dst.open("a", encoding="utf-8") as df:
             df.writelines(delta_lines)
 
+        last_user = ""
+        last_assistant = ""
         for offset, raw_line in enumerate(delta_lines):
             line_no = existing_lines + offset + 1
             text, role, ts = _extract_transcript_text(raw_line)
             if text:
                 snippet = text[:400].replace("\n", " ")
-                new_entries.append((conversation_id, line_no, role, snippet, ts))
+                new_entries.append((conversation_id, line_no, role, snippet, ts, text))
+                kind = _classify_role(role)
+                if kind == "user":
+                    last_user = text.replace("\n", " ").strip()
+                elif kind == "assistant":
+                    last_assistant = text.replace("\n", " ").strip()
 
         if new_entries:
             with self._connect() as conn:
-                for sid, lno, role, snippet, ts in new_entries:
+                for sid, lno, role, snippet, ts, full_text in new_entries:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO archive_entries
@@ -764,12 +773,22 @@ class ProjectMemoryStore:
                     )
                     conn.execute(
                         "INSERT INTO archive_fts (session_id, line_no, search_tokens) VALUES (?, ?, ?)",
-                        (sid, lno, tokenize_for_fts(snippet)),
+                        (sid, lno, tokenize_for_fts(full_text)),
                     )
+            self.update_auto_checkpoint(
+                conversation_id=conversation_id,
+                total_lines=len(all_src_lines),
+                last_user=last_user,
+                last_assistant=last_assistant,
+            )
         return len(new_entries)
 
     def read_archive_lines(
-        self, session_id: str, line_start: int = 1, line_end: int = 20
+        self,
+        session_id: str,
+        line_start: int = 1,
+        line_end: int = 20,
+        max_chars: int = 1200,
     ) -> Optional[Dict[str, Any]]:
         self.ensure_initialized()
         path = self.archive_dir / f"{session_id}.jsonl"
@@ -780,6 +799,7 @@ class ProjectMemoryStore:
             path = matches[0]
         start = max(1, int(line_start or 1))
         end = max(start, min(int(line_end or start + 20), start + 80))
+        cap = max(200, min(int(max_chars or 1200), 8000))
         extracted = []
         with path.open("r", encoding="utf-8", errors="replace") as f:
             for idx, line in enumerate(f, start=1):
@@ -787,10 +807,10 @@ class ProjectMemoryStore:
                     continue
                 if idx > end:
                     break
-                text, role, ts = _extract_transcript_text(line)
+                text, role, ts = _extract_transcript_text(line, include_tool_output=True)
                 if text:
                     extracted.append(
-                        {"line_no": idx, "role": role, "timestamp": ts, "text": text[:1200]}
+                        {"line_no": idx, "role": role, "timestamp": ts, "text": text[:cap]}
                     )
         return {
             "session_id": path.stem,
@@ -798,6 +818,41 @@ class ProjectMemoryStore:
             "line_end": end,
             "entries": extracted,
         }
+
+    def load_auto_checkpoint(self) -> Dict[str, Any]:
+        if not self.checkpoint_path.exists():
+            return {}
+        try:
+            data = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def update_auto_checkpoint(
+        self,
+        conversation_id: str,
+        total_lines: int,
+        last_user: str = "",
+        last_assistant: str = "",
+        changed_files: Optional[List[str]] = None,
+    ) -> None:
+        self.local_dir.mkdir(parents=True, exist_ok=True)
+        prev = self.load_auto_checkpoint()
+        same_session = prev.get("session_id") == conversation_id
+        user_text = last_user[:180] if last_user else (prev.get("last_user", "") if same_session else "")
+        asst_text = last_assistant[:240] if last_assistant else (prev.get("last_assistant", "") if same_session else "")
+        files = changed_files if changed_files is not None else get_git_changed_files(self.project_root)
+        payload = {
+            "session_id": conversation_id,
+            "total_lines": int(total_lines),
+            "updated_at": local_now_str(),
+            "last_user": user_text,
+            "last_assistant": asst_text,
+            "changed_files": files[:5],
+        }
+        self.checkpoint_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
     def load_state(self) -> Dict[str, Any]:
         if not self.state_path.exists():
@@ -830,7 +885,18 @@ class ProjectMemoryStore:
         }
 
 
-def _extract_transcript_text(raw_line: str) -> Tuple[str, str, str]:
+def _classify_role(role: str) -> str:
+    low = (role or "").lower()
+    if "user" in low:
+        return "user"
+    if any(k in low for k in ("assistant", "model", "planner")):
+        return "assistant"
+    return "other"
+
+
+def _extract_transcript_text(
+    raw_line: str, include_tool_output: bool = False
+) -> Tuple[str, str, str]:
     """Best-effort extraction of readable user/assistant text from JSONL transcript lines."""
     raw_line = raw_line.strip()
     if not raw_line:
@@ -845,9 +911,11 @@ def _extract_transcript_text(raw_line: str) -> Tuple[str, str, str]:
     ts = str(obj.get("timestamp") or obj.get("createdAt") or obj.get("time") or "")
     role = str(obj.get("role") or obj.get("type") or obj.get("stepType") or "event")
 
-    # Skip noisy tool outputs if clearly marked
+    # Always skip noisy injected system messages; skip tool outputs during FTS indexing unless requested
     low_role = role.lower()
-    if any(k in low_role for k in ("tool_result", "tool_output", "system_message")):
+    if "system_message" in low_role:
+        return "", "", ""
+    if not include_tool_output and any(k in low_role for k in ("tool_result", "tool_output")):
         return "", "", ""
 
     # Common text locations across CLI transcript schemas

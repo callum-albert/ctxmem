@@ -25,6 +25,7 @@ from memory_core import MEMORY_DIR_NAME, ProjectMemoryStore, get_git_changed_fil
 MAX_HANDOFF_CHARS = 2400
 MAX_INDEX_CHARS = 1800
 MAX_PREFS_CHARS = 1200
+MAX_CHECKPOINT_CHARS = 600
 _LOCAL_AGENT_DIRS = {".agents", ".agent", "_agents", "_agent"}
 
 
@@ -114,7 +115,13 @@ def handle_session_start(store: ProjectMemoryStore, payload: Dict[str, Any]) -> 
     # Standing user preferences / constraints (always injected unconditionally, before handoff)
     pref_cards = store.get_cards_by_type("preference", limit=12)
 
-    if not has_active_handoff and not has_cards and not pref_cards:
+    # Zero-token auto-checkpoint from the previous session's L2 archive
+    conv_id = str(payload.get("conversationId") or "default")
+    ckpt = store.load_auto_checkpoint()
+    ckpt_sid = str(ckpt.get("session_id") or "")
+    has_checkpoint = bool(ckpt_sid and ckpt_sid != conv_id)
+
+    if not has_active_handoff and not has_cards and not pref_cards and not has_checkpoint:
         return {}
 
     parts = [
@@ -138,6 +145,22 @@ def handle_session_start(store: ProjectMemoryStore, payload: Dict[str, Any]) -> 
     if has_active_handoff:
         parts.append("\n### Current Handoff\n" + _truncate(handoff, MAX_HANDOFF_CHARS))
 
+    if has_checkpoint:
+        ck_lines = [
+            "\n### Latest Auto-Checkpoint (0-Token L2 Anchor)",
+            f"- **Last Session**: `{ckpt_sid}` (lines 1-{ckpt.get('total_lines', '?')}, updated {ckpt.get('updated_at', '')})",
+        ]
+        if ckpt.get("last_user"):
+            ck_lines.append(f"- **Last User**: {ckpt['last_user']}")
+        if ckpt.get("last_assistant"):
+            ck_lines.append(f"- **Last Assistant**: {ckpt['last_assistant']}")
+        if ckpt.get("changed_files"):
+            ck_lines.append(f"- **Modified Files**: {', '.join(ckpt['changed_files'][:5])}")
+        ck_lines.append(
+            "- *(Use `memory_read(archive_session=..., line_start=..., line_end=...)` if you need exact details from that session.)*"
+        )
+        parts.append("\n".join(ck_lines)[:MAX_CHECKPOINT_CHARS])
+
     if git_hits:
         lines = ["\n### Memories Linked to Currently Modified Files"]
         for c in git_hits:
@@ -147,7 +170,6 @@ def handle_session_start(store: ProjectMemoryStore, payload: Dict[str, Any]) -> 
         parts.append("\n### Recent Memory Index (L0)\n" + _truncate(index_text, MAX_INDEX_CHARS))
 
     # Reset per-session hook dedup state
-    conv_id = str(payload.get("conversationId") or "default")
     state = store.load_state()
     shown_seed = [c["id"] for c in git_hits] + [c["id"] for c in pref_cards]
     state.setdefault("sessions", {})[conv_id] = {
@@ -197,8 +219,30 @@ def handle_pre_invocation(store: ProjectMemoryStore, payload: Dict[str, Any]) ->
     fresh = [c for c in cards if c["id"] not in shown and float(c.get("score", 0)) >= 1.5][:4]
 
     if not fresh:
+        # Lightweight L2 archive fallback hint only when L1 cards didn't match
+        l2_res = store.search(query=user_input, files=None, include_archive=True, limit=2)
+        archive_hits = (l2_res.get("archive_hits") or [])[:2]
         store.save_state(state)
-        return {}
+        if not archive_hits:
+            return {}
+        l2_lines = [
+            "[Project Memory Recall] No L1 card matched, but L2 archive has hits "
+            "(call `memory_read(archive_session=..., line_start=..., line_end=...)` if needed):"
+        ]
+        for ah in archive_hits:
+            snip = str(ah.get("snippet") or "")[:140]
+            l2_lines.append(
+                f"- `{ah['session_id']}` line {ah['line_no']} ({ah['role']}): {snip}"
+            )
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "\n".join(l2_lines),
+                    }
+                }
+            ]
+        }
 
     sess["shown_ids"] = list(shown.union(c["id"] for c in fresh))[-30:]
     store.save_state(state)

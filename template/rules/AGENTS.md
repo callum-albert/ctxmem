@@ -20,4 +20,4 @@ This workspace has a local cross-session **Project Memory** system (`.project-me
 3. **Cross-Session Handoff (Prevent Context Bloat)**:
    - At the end of a multi-step task, before wrapping up, or when the user asks to hand off / checkpoint, call `memory_handoff_update(...)` with the current goal, `constraints` (any active user preferences/rules that `next_steps` must obey), concise completed items, concrete next steps, key decisions, open questions, and related files/assets.
    - Keep `completed` concise (offload detailed historical milestones into cards) so `handoff.md` stays compact and never gets truncated.
-   - This lets the user start a fresh, lightweight session at any time without losing progress or working conventions.
+   - Every turn's raw transcript is already archived in L2 with a 0-token `Latest Auto-Checkpoint` anchor in L0, so the user can start a fresh session at any time without returning to a stale/long session just to update `handoff.md`.
